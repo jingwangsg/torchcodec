@@ -2,7 +2,11 @@
 #include <c10/cuda/CUDAStream.h>
 #include <npp.h>
 #include <torch/types.h>
+#include <torch/version.h>
 #include <mutex>
+#include <chrono>
+#include <iostream>
+#include <iomanip>
 
 #include "src/torchcodec/_core/Cache.h"
 #include "src/torchcodec/_core/CudaDeviceInterface.h"
@@ -15,6 +19,13 @@ extern "C" {
 
 namespace facebook::torchcodec {
 namespace {
+
+// Global flag to enable/disable profiling via environment variable
+// Set TORCHCODEC_ENABLE_PROFILING=1 to enable
+static bool g_profiling_enabled = []() {
+  const char* env = std::getenv("TORCHCODEC_ENABLE_PROFILING");
+  return env != nullptr && std::string(env) == "1";
+}();
 
 static bool g_cuda =
     registerDeviceInterface(torch::kCUDA, [](const torch::Device& device) {
@@ -177,6 +188,11 @@ CudaDeviceInterface::CudaDeviceInterface(const torch::Device& device)
 }
 
 CudaDeviceInterface::~CudaDeviceInterface() {
+  // Print performance statistics if profiling was enabled and frames were decoded
+  if (g_profiling_enabled && perfStats_.total_frames_decoded > 0) {
+    printPerformanceStats();
+  }
+
   if (ctx_) {
     g_cached_hw_device_ctxs.addIfCacheHasCapacity(device_, std::move(ctx_));
   }
@@ -205,6 +221,9 @@ void CudaDeviceInterface::convertAVFrameToFrameOutput(
     UniqueAVFrame& avFrame,
     FrameOutput& frameOutput,
     std::optional<torch::Tensor> preAllocatedOutputTensor) {
+  // Performance profiling: track total time and frame count
+  auto frame_start_time = std::chrono::high_resolution_clock::now();
+
   if (avFrame->format != AV_PIX_FMT_CUDA) {
     // The frame's format is AV_PIX_FMT_CUDA if and only if its content is on
     // the GPU. In this branch, the frame is on the CPU: this is what NVDEC
@@ -271,7 +290,21 @@ void CudaDeviceInterface::convertAVFrameToFrameOutput(
         "x3, got ",
         shape);
   } else {
+    // Profile tensor allocation
+    auto alloc_start = std::chrono::high_resolution_clock::now();
     dst = allocateEmptyHWCTensor(height, width, device_);
+    if (g_profiling_enabled) {
+      auto alloc_end = std::chrono::high_resolution_clock::now();
+      double elapsed_ms =
+          std::chrono::duration<double, std::milli>(alloc_end - alloc_start)
+              .count();
+      updateStats(
+          perfStats_.tensor_alloc_count,
+          perfStats_.tensor_alloc_total_ms,
+          perfStats_.tensor_alloc_min_ms,
+          perfStats_.tensor_alloc_max_ms,
+          elapsed_ms);
+    }
   }
 
   torch::DeviceIndex deviceIndex = getNonNegativeDeviceIndex(device_);
@@ -290,14 +323,93 @@ void CudaDeviceInterface::convertAVFrameToFrameOutput(
       "The AVFrame's hw_frames_ctx does not have a device_ctx. ");
   auto cudaDeviceCtx =
       static_cast<AVCUDADeviceContext*>(hwFramesCtx->device_ctx->hwctx);
+
+  // Profile CUDA Event creation
+  auto event_create_start = std::chrono::high_resolution_clock::now();
   at::cuda::CUDAEvent nvdecDoneEvent;
+  if (g_profiling_enabled) {
+    auto event_create_end = std::chrono::high_resolution_clock::now();
+    double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            event_create_end - event_create_start)
+            .count();
+    updateStats(
+        perfStats_.event_create_count,
+        perfStats_.event_create_total_ms,
+        perfStats_.event_create_min_ms,
+        perfStats_.event_create_max_ms,
+        elapsed_ms);
+  }
+
+  // Profile Stream Get External
+  auto stream_ext_start = std::chrono::high_resolution_clock::now();
   at::cuda::CUDAStream nvdecStream = // That's always the default stream. Sad.
       c10::cuda::getStreamFromExternal(cudaDeviceCtx->stream, deviceIndex);
+  if (g_profiling_enabled) {
+    auto stream_ext_end = std::chrono::high_resolution_clock::now();
+    double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            stream_ext_end - stream_ext_start)
+            .count();
+    updateStats(
+        perfStats_.stream_get_external_count,
+        perfStats_.stream_get_external_total_ms,
+        perfStats_.stream_get_external_min_ms,
+        perfStats_.stream_get_external_max_ms,
+        elapsed_ms);
+  }
+
+  // Profile Event record
+  auto event_record_start = std::chrono::high_resolution_clock::now();
   nvdecDoneEvent.record(nvdecStream);
+  if (g_profiling_enabled) {
+    auto event_record_end = std::chrono::high_resolution_clock::now();
+    double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            event_record_end - event_record_start)
+            .count();
+    updateStats(
+        perfStats_.event_record_count,
+        perfStats_.event_record_total_ms,
+        perfStats_.event_record_min_ms,
+        perfStats_.event_record_max_ms,
+        elapsed_ms);
+  }
 
   // Don't start NPP work before NVDEC is done decoding the frame!
+  // Profile Stream Get Current
+  auto stream_cur_start = std::chrono::high_resolution_clock::now();
   at::cuda::CUDAStream nppStream = at::cuda::getCurrentCUDAStream(deviceIndex);
+  if (g_profiling_enabled) {
+    auto stream_cur_end = std::chrono::high_resolution_clock::now();
+    double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            stream_cur_end - stream_cur_start)
+            .count();
+    updateStats(
+        perfStats_.stream_get_current_count,
+        perfStats_.stream_get_current_total_ms,
+        perfStats_.stream_get_current_min_ms,
+        perfStats_.stream_get_current_max_ms,
+        elapsed_ms);
+  }
+
+  // Profile Event block
+  auto event_block_start = std::chrono::high_resolution_clock::now();
   nvdecDoneEvent.block(nppStream);
+  if (g_profiling_enabled) {
+    auto event_block_end = std::chrono::high_resolution_clock::now();
+    double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            event_block_end - event_block_start)
+            .count();
+    updateStats(
+        perfStats_.event_block_count,
+        perfStats_.event_block_total_ms,
+        perfStats_.event_block_min_ms,
+        perfStats_.event_block_max_ms,
+        elapsed_ms);
+  }
 
   // Create the NPP context if we haven't yet.
   nppCtx_->hStream = nppStream.stream();
@@ -312,6 +424,9 @@ void CudaDeviceInterface::convertAVFrameToFrameOutput(
   Npp8u* yuvData[2] = {avFrame->data[0], avFrame->data[1]};
 
   NppStatus status;
+
+  // Profile NPP color conversion (start timing before the conversion)
+  auto npp_convert_start = std::chrono::high_resolution_clock::now();
 
   // For background, see
   // Note [YUV -> RGB Color Conversion, color space and color range]
@@ -363,7 +478,34 @@ void CudaDeviceInterface::convertAVFrameToFrameOutput(
         oSizeROI,
         *nppCtx_);
   }
+
+  // Profile NPP color conversion (end timing after the conversion)
+  if (g_profiling_enabled) {
+    auto npp_convert_end = std::chrono::high_resolution_clock::now();
+    double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            npp_convert_end - npp_convert_start)
+            .count();
+    updateStats(
+        perfStats_.npp_convert_count,
+        perfStats_.npp_convert_total_ms,
+        perfStats_.npp_convert_min_ms,
+        perfStats_.npp_convert_max_ms,
+        elapsed_ms);
+  }
+
   TORCH_CHECK(status == NPP_SUCCESS, "Failed to convert NV12 frame.");
+
+  // Profile total frame conversion time
+  if (g_profiling_enabled) {
+    auto frame_end_time = std::chrono::high_resolution_clock::now();
+    double total_elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            frame_end_time - frame_start_time)
+            .count();
+    perfStats_.total_frames_decoded++;
+    perfStats_.total_convert_time_ms += total_elapsed_ms;
+  }
 }
 
 // inspired by https://github.com/FFmpeg/FFmpeg/commit/ad67ea9
@@ -389,6 +531,137 @@ std::optional<const AVCodec*> CudaDeviceInterface::findCodec(
   }
 
   return std::nullopt;
+}
+
+void CudaDeviceInterface::printPerformanceStats() const {
+  // Helper lambda to calculate average
+  auto calcAvg = [](double total, int64_t count) -> double {
+    return count > 0 ? total / count : 0.0;
+  };
+
+  // Helper lambda to convert ms to μs
+  auto msToUs = [](double ms) -> double { return ms * 1000.0; };
+
+  std::cout << "\n";
+  std::cout << "========================================\n";
+  std::cout << "TorchCodec CUDA Performance Statistics\n";
+  std::cout << "========================================\n";
+  std::cout << "PyTorch Version: " << TORCH_VERSION << "\n";
+  std::cout << "Device: " << device_.str() << "\n";
+  std::cout << "Total Frames: " << perfStats_.total_frames_decoded << "\n";
+  std::cout << "\n";
+
+  // Print table header
+  std::cout << std::left;
+  std::cout << std::setw(30) << "Operation"
+            << std::setw(10) << "Count"
+            << std::setw(12) << "Avg(μs)"
+            << std::setw(12) << "Min(μs)"
+            << std::setw(12) << "Max(μs)"
+            << std::setw(12) << "Total(ms)"
+            << std::setw(10) << "%Total" << "\n";
+  std::cout << std::string(98, '-') << "\n";
+
+  // Calculate total PyTorch overhead (excluding NPP conversion)
+  double pytorch_overhead_ms =
+      perfStats_.tensor_alloc_total_ms + perfStats_.stream_get_current_total_ms +
+      perfStats_.stream_get_external_total_ms +
+      perfStats_.event_create_total_ms + perfStats_.event_record_total_ms +
+      perfStats_.event_block_total_ms;
+
+  // Print each operation's statistics
+  auto printRow = [&](const std::string& name,
+                      int64_t count,
+                      double total_ms,
+                      double min_ms,
+                      double max_ms) {
+    double avg_ms = calcAvg(total_ms, count);
+    double percent =
+        (perfStats_.total_convert_time_ms > 0)
+            ? (total_ms / perfStats_.total_convert_time_ms * 100.0)
+            : 0.0;
+
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << std::setw(30) << name << std::setw(10) << count
+              << std::setw(12) << msToUs(avg_ms) << std::setw(12)
+              << msToUs(min_ms < 1e9 ? min_ms : 0.0) << std::setw(12)
+              << msToUs(max_ms) << std::setw(12) << total_ms << std::setw(10)
+              << percent << "%\n";
+  };
+
+  printRow(
+      "Tensor Allocation",
+      perfStats_.tensor_alloc_count,
+      perfStats_.tensor_alloc_total_ms,
+      perfStats_.tensor_alloc_min_ms,
+      perfStats_.tensor_alloc_max_ms);
+
+  printRow(
+      "Stream Get (Current)",
+      perfStats_.stream_get_current_count,
+      perfStats_.stream_get_current_total_ms,
+      perfStats_.stream_get_current_min_ms,
+      perfStats_.stream_get_current_max_ms);
+
+  printRow(
+      "Stream Get (External)",
+      perfStats_.stream_get_external_count,
+      perfStats_.stream_get_external_total_ms,
+      perfStats_.stream_get_external_min_ms,
+      perfStats_.stream_get_external_max_ms);
+
+  printRow(
+      "Event Create",
+      perfStats_.event_create_count,
+      perfStats_.event_create_total_ms,
+      perfStats_.event_create_min_ms,
+      perfStats_.event_create_max_ms);
+
+  printRow(
+      "Event Record",
+      perfStats_.event_record_count,
+      perfStats_.event_record_total_ms,
+      perfStats_.event_record_min_ms,
+      perfStats_.event_record_max_ms);
+
+  printRow(
+      "Event Block",
+      perfStats_.event_block_count,
+      perfStats_.event_block_total_ms,
+      perfStats_.event_block_min_ms,
+      perfStats_.event_block_max_ms);
+
+  printRow(
+      "NPP Color Conversion",
+      perfStats_.npp_convert_count,
+      perfStats_.npp_convert_total_ms,
+      perfStats_.npp_convert_min_ms,
+      perfStats_.npp_convert_max_ms);
+
+  std::cout << std::string(98, '-') << "\n";
+
+  // Print summary
+  double pytorch_overhead_percent =
+      (perfStats_.total_convert_time_ms > 0)
+          ? (pytorch_overhead_ms / perfStats_.total_convert_time_ms * 100.0)
+          : 0.0;
+  double avg_total_per_frame =
+      calcAvg(perfStats_.total_convert_time_ms, perfStats_.total_frames_decoded);
+
+  std::cout << std::fixed << std::setprecision(2);
+  std::cout << std::setw(30) << "PyTorch Overhead (Total)" << std::setw(10)
+            << "" << std::setw(12) << msToUs(calcAvg(pytorch_overhead_ms, perfStats_.total_frames_decoded))
+            << std::setw(12) << "" << std::setw(12) << ""
+            << std::setw(12) << pytorch_overhead_ms << std::setw(10)
+            << pytorch_overhead_percent << "%\n";
+
+  std::cout << std::setw(30) << "Total per Frame" << std::setw(10) << ""
+            << std::setw(12) << msToUs(avg_total_per_frame) << std::setw(12)
+            << "" << std::setw(12) << "" << std::setw(12)
+            << perfStats_.total_convert_time_ms << std::setw(10) << "100.0%\n";
+
+  std::cout << "========================================\n";
+  std::cout << std::endl;
 }
 
 } // namespace facebook::torchcodec

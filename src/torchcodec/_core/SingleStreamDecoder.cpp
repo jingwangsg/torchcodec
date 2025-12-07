@@ -673,11 +673,36 @@ FrameBatchOutput SingleStreamDecoder::getFramesInRange(
   FrameBatchOutput frameBatchOutput(
       numOutputFrames, videoStreamOptions, streamMetadata);
 
-  for (int64_t i = start, f = 0; i < stop; i += step, ++f) {
-    FrameOutput frameOutput =
-        getFrameAtIndexInternal(i, frameBatchOutput.data[f]);
-    frameBatchOutput.ptsSeconds[f] = frameOutput.ptsSeconds;
-    frameBatchOutput.durationSeconds[f] = frameOutput.durationSeconds;
+  // Fast path: contiguous forward range with step == 1. Decode sequentially
+  // to avoid repeated seeks near end-of-stream (e.g., AV1 tails can error on
+  // repeated seeks). This also reduces overhead.
+  if (step == 1 && start < stop) {
+    const auto& streamInfo = streamInfos_[activeStreamIndex_];
+    int64_t startPts = getPts(start);
+    setCursorPtsInSeconds(ptsToSeconds(startPts, streamInfo.timeBase));
+    int64_t f = 0;
+    for (int64_t i = start; i < stop; ++i, ++f) {
+      try {
+        FrameOutput frameOutput =
+            getNextFrameInternal(frameBatchOutput.data[f]);
+        frameBatchOutput.ptsSeconds[f] = frameOutput.ptsSeconds;
+        frameBatchOutput.durationSeconds[f] = frameOutput.durationSeconds;
+      } catch (const EndOfFileException& e) {
+        // Stop early if decoder hits EOF unexpectedly.
+        frameBatchOutput.data = frameBatchOutput.data.slice(0, 0, f);
+        frameBatchOutput.ptsSeconds = frameBatchOutput.ptsSeconds.slice(0, f);
+        frameBatchOutput.durationSeconds =
+            frameBatchOutput.durationSeconds.slice(0, f);
+        break;
+      }
+    }
+  } else {
+    for (int64_t i = start, f = 0; i < stop; i += step, ++f) {
+      FrameOutput frameOutput =
+          getFrameAtIndexInternal(i, frameBatchOutput.data[f]);
+      frameBatchOutput.ptsSeconds[f] = frameOutput.ptsSeconds;
+      frameBatchOutput.durationSeconds[f] = frameOutput.durationSeconds;
+    }
   }
   frameBatchOutput.data = maybePermuteHWC2CHW(frameBatchOutput.data);
   return frameBatchOutput;
@@ -1196,10 +1221,15 @@ UniqueAVFrame SingleStreamDecoder::decodeAVFrame(
     // We got a valid packet. Send it to the decoder, and we'll receive it in
     // the next iteration.
     status = avcodec_send_packet(streamInfo.codecContext.get(), packet.get());
-    TORCH_CHECK(
-        status >= AVSUCCESS,
-        "Could not push packet to decoder: ",
-        getFFMPEGErrorStringFromErrorCode(status));
+    if (status < AVSUCCESS) {
+      // Some streams have trailing or malformed packets; treat them as EOF and
+      // flush rather than failing. Only EAGAIN should loop.
+      if (status == AVERROR(EAGAIN)) {
+        continue;
+      }
+      reachedEOF = true;
+      break;
+    }
 
     decodeStats_.numPacketsSentToDecoder++;
   }

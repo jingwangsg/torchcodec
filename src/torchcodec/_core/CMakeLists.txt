@@ -266,19 +266,21 @@ else()
     # Get the first element of the list, which is the major version
     list(GET libavcodec_version_list 0 libavcodec_major_version)
 
-    if (${libavcodec_major_version} STREQUAL "58")
+    if (${libavcodec_major_version} LESS 58)
+        message(
+            FATAL_ERROR
+            "Unsupported libavcodec version: ${libavcodec_major_version}. Minimum required version is 58 (FFmpeg 4)."
+        )
+    elseif (${libavcodec_major_version} STREQUAL "58")
         set(ffmpeg_major_version "4")
     elseif (${libavcodec_major_version} STREQUAL "59")
         set(ffmpeg_major_version "5")
     elseif (${libavcodec_major_version} STREQUAL "60")
         set(ffmpeg_major_version "6")
-    elseif (${libavcodec_major_version} STREQUAL "61")
-        set(ffmpeg_major_version "7")
     else()
-        message(
-            FATAL_ERROR
-            "Unsupported libavcodec version: ${libavcodec_major_version}"
-        )
+        # For libavcodec >= 61 (FFmpeg 7+), use FFmpeg 7 libraries
+        set(ffmpeg_major_version "7")
+        message(STATUS "Using FFmpeg 7 libraries for libavcodec version ${libavcodec_major_version}")
     endif()
 
     make_torchcodec_libraries(${ffmpeg_major_version} PkgConfig::LIBAV)

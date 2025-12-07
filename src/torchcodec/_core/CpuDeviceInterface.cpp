@@ -79,12 +79,11 @@ void CpuDeviceInterface::convertAVFrameToFrameOutput(
   // choose color conversion library publicly; we only use this ability
   // internally.
 
-  // swscale requires widths to be multiples of 32:
-  // https://stackoverflow.com/questions/74351955/turn-off-sw-scale-conversion-to-planar-yuv-32-byte-alignment-requirements
-  // so we fall back to filtergraph if the width is not a multiple of 32.
-  auto defaultLibrary = (expectedOutputWidth % 32 == 0)
-      ? ColorConversionLibrary::SWSCALE
-      : ColorConversionLibrary::FILTERGRAPH;
+  // Prefer swscale for all widths. Using filtergraph for non-32-multiple
+  // widths has been observed to fail on some streams (“Failed to set output
+  // pixel formats”), while swscale handles them fine, so keep swscale as the
+  // default for robustness.
+  auto defaultLibrary = ColorConversionLibrary::SWSCALE;
 
   ColorConversionLibrary colorConversionLibrary =
       videoStreamOptions.colorConversionLibrary.value_or(defaultLibrary);
